@@ -1,0 +1,358 @@
+/**
+ * @file    vector_join.c
+ * @brief   Vector Join (VJ) implementations: VJ-1B, VJ-2B, VJ-4B, PRVJ-1B.
+ *
+ * Principle:
+ *   The build relation R is generated with unique keys in [0, maxid) where
+ *   maxid = |R|.  A "vector" is a direct-index lookup table over this key
+ *   domain: slot k holds the existence mark of key k, and each slot takes
+ *   VLEN bytes (1/2/4).  Total vector size = maxid * VLEN + 4096 (aligned).
+ *
+ *   Build:   for each tuple t of R:  vec[t.key] = 1
+ *   Probe:   for each tuple t of S:  match += (vec[t.key] != 0)
+ *
+ *   Both phases are parallelized over nthreads by splitting the relations.
+ *   PRVJ-1B additionally splits the key domain into radix buckets so that
+ *   each bucket owns a contiguous sub-vector (better cache locality).
+ *
+ * (c) 2026, MEMDB cold-start benchmark environment.
+ */
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <pthread.h>            /* pthread_* */
+#include <stdio.h>              /* printf */
+#include <stdlib.h>             /* calloc */
+#include <string.h>             /* memset */
+#include <sys/time.h>           /* gettimeofday */
+
+#include "vector_join.h"
+#include "rdtsc.h"              /* startTimer, stopTimer */
+#include "common/cpu_mapping.h"        /* get_cpu_id */
+#include "affinity.h"           /* pthread_attr_setaffinity_np */
+#include "barrier.h"            /* pthread_barrier_* */
+
+#ifndef BARRIER_ARRIVE
+#define BARRIER_ARRIVE(B,RV)                            \
+    RV = pthread_barrier_wait(B);                       \
+    if(RV !=0 && RV != PTHREAD_BARRIER_SERIAL_THREAD){  \
+        printf("Couldn't wait on barrier\n");           \
+        exit(EXIT_FAILURE);                             \
+    }
+#endif
+
+/** Radix bits used by PRVJ-1B for key-domain bucketing. */
+#ifndef PRVJ_RADIX_BITS
+#define PRVJ_RADIX_BITS 8
+#endif
+
+/** Extra alignment/padding reported in the vector size (matches the
+ *  historical VJ-VECTOR-SIZE-BYTES = maxid*VLEN + 4096). */
+#define VJ_PADDING_BYTES 4096
+
+/** Arguments passed to the worker threads. */
+typedef struct vj_arg_t vj_arg_t;
+
+struct vj_arg_t {
+    int32_t      tid;
+    uint8_t    * vec;            /* vector (shared) */
+    uint64_t     maxid;          /* key domain size (= |R|) */
+    int          vlen;           /* slot width in bytes: 1, 2 or 4 */
+    relation_t   relR;           /* thread-local slice of R */
+    relation_t   relS;           /* thread-local slice of S */
+    pthread_barrier_t * barrier;
+    int64_t      num_results;
+    uint64_t     timer1, timer2; /* cycles: total, build */
+    struct timeval start, end;
+    /* PRVJ layout: bucket id = key >> shift, in-bucket offset = key & (subsz-1) */
+    int          use_buckets;
+    int          shift;
+    uint64_t     subsz;
+    uint64_t     nbuckets;
+};
+
+/**
+ * Thread-local slice of a relation, starting from a given offset.
+ */
+static inline void
+slice_relation(const relation_t * rel, uint64_t offset, uint64_t count,
+               relation_t * out)
+{
+    out->tuples     = rel->tuples + offset;
+    out->num_tuples = count;
+}
+
+/**
+ * The generated key domain is [0, maxid]: keys 1..maxid-1 are produced
+ * by the generator's firstkey sequence and the boundary key maxid itself
+ * is produced once (firstkey wraps to 0, which is never stored).
+ * Hence the vector needs maxid+1 slots; key maxid is legal.
+ */
+#define VJ_KEY_RANGE(maxid) ((maxid) + 1)
+
+/** Writes mark "1" into slot key (defensive: skip keys outside [0,maxid]). */
+static inline void
+vj_mark(void * vec, int vlen, int64_t key, uint64_t maxid)
+{
+    if(key < 0 || (uint64_t)key > maxid)
+        return;
+    switch(vlen) {
+        case 1: ((uint8_t *) vec)[key] = 1; break;
+        case 2: ((uint16_t *) vec)[key] = 1; break;
+        default: ((uint32_t *) vec)[key] = 1; break;
+    }
+}
+
+/** Reads the mark of slot key; returns nonzero if present. */
+static inline int
+vj_probe(const void * vec, int vlen, int64_t key, uint64_t maxid)
+{
+    if(key < 0 || (uint64_t)key > maxid)
+        return 0;
+    switch(vlen) {
+        case 1: return ((const uint8_t *) vec)[key] != 0;
+        case 2: return ((const uint16_t *) vec)[key] != 0;
+        default: return ((const uint32_t *) vec)[key] != 0;
+    }
+}
+
+/** Marks the slot of key inside a radix-bucketed vector (PRVJ layout). */
+static inline void
+prvj_mark(uint8_t * vec, int64_t key, uint64_t maxid, int shift, uint64_t subsz)
+{
+    if(key < 0 || (uint64_t)key > maxid)
+        return;
+    uint64_t bucket = (uint64_t)key >> shift;
+    uint64_t off    = (uint64_t)key & (subsz - 1);
+    vec[bucket * subsz + off] = 1;
+}
+
+/** Probes the slot of key inside a radix-bucketed vector (PRVJ layout). */
+static inline int
+prvj_probe(const uint8_t * vec, int64_t key, uint64_t maxid,
+           int shift, uint64_t subsz)
+{
+    if(key < 0 || (uint64_t)key > maxid)
+        return 0;
+    uint64_t bucket = (uint64_t)key >> shift;
+    uint64_t off    = (uint64_t)key & (subsz - 1);
+    return vec[bucket * subsz + off] != 0;
+}
+
+/** Worker thread: build its R-slice into the vector, then probe its
+ *  S-slice against the vector.  A barrier separates build and probe. */
+static void *
+vj_thread(void * param)
+{
+    vj_arg_t * args = (vj_arg_t *) param;
+    int rv;
+    uint64_t i;
+
+    BARRIER_ARRIVE(args->barrier, rv);
+
+    if(args->tid == 0) {
+        gettimeofday(&args->start, NULL);
+        startTimer(&args->timer1);
+        startTimer(&args->timer2);
+    }
+
+    /* ---- build phase ---- */
+    if(args->use_buckets) {
+        for(i = 0; i < args->relR.num_tuples; i++)
+            prvj_mark(args->vec, args->relR.tuples[i].key,
+                      args->maxid, args->shift, args->subsz);
+    } else {
+        for(i = 0; i < args->relR.num_tuples; i++)
+            vj_mark(args->vec, args->vlen, args->relR.tuples[i].key,
+                    args->maxid);
+    }
+
+    BARRIER_ARRIVE(args->barrier, rv);
+
+    if(args->tid == 0)
+        stopTimer(&args->timer2);   /* build finished */
+
+    /* ---- probe phase ---- */
+    int64_t matches = 0;
+    if(args->use_buckets) {
+        for(i = 0; i < args->relS.num_tuples; i++)
+            matches += prvj_probe(args->vec, args->relS.tuples[i].key,
+                                  args->maxid, args->shift, args->subsz);
+    } else {
+        for(i = 0; i < args->relS.num_tuples; i++)
+            matches += vj_probe(args->vec, args->vlen,
+                                args->relS.tuples[i].key, args->maxid);
+    }
+    args->num_results = matches;
+
+    BARRIER_ARRIVE(args->barrier, rv);
+    if(args->tid == 0) {
+        stopTimer(&args->timer1);
+        gettimeofday(&args->end, NULL);
+    }
+
+    return 0;
+}
+
+/** Prints the timing in the same format as the other joins. */
+static void
+print_vj_timing(uint64_t total, uint64_t build, uint64_t numtuples,
+                int64_t result, struct timeval * start, struct timeval * end)
+{
+    double diff_usec = (((*end).tv_sec*1000000L + (*end).tv_usec)
+                        - ((*start).tv_sec*1000000L+(*start).tv_usec));
+    double cyclestuple = (numtuples > 0) ? ((double)total / numtuples) : 0.0;
+
+    fprintf(stdout, "RUNTIME TOTAL, BUILD, PART (cycles): \n");
+    fprintf(stdout, "%llu \t %llu \t 0 \n", total, build);
+    fprintf(stdout, "MY-TOTAL-TIME-USECS: %.4lf \n", diff_usec);
+    fprintf(stdout, "TOTAL-TIME-USECS, TOTAL-TUPLES, CYCLES-PER-TUPLE: \n");
+    fprintf(stdout, "%.4lf \t %llu \t ", diff_usec, result);
+    fflush(stdout);
+    fprintf(stdout, "%.4lf \n", cyclestuple);
+    fflush(stdout);
+}
+
+/**
+ * Common driver for all vector-join variants.
+ *
+ * @param relR      build relation
+ * @param relS      probe relation
+ * @param nthreads  number of threads
+ * @param vlen      slot width in bytes (1, 2, 4); 0 selects PRVJ bucketing
+ */
+static result_t *
+vj_join_run(relation_t * relR, relation_t * relS, int nthreads, int vlen)
+{
+    uint64_t maxid = relR->num_tuples;
+    int use_buckets = (vlen == 0);
+    int slot = use_buckets ? 1 : vlen;
+    /* reported size follows the historical formula maxid*VLEN + 4096;
+       internally we allocate what the layout really needs */
+    uint64_t vec_bytes   = maxid * slot + VJ_PADDING_BYTES;
+    uint64_t alloc_bytes = vec_bytes;
+
+    pthread_t tid[nthreads];
+    pthread_attr_t attr;
+    pthread_barrier_t barrier;
+    cpu_set_t set;
+    vj_arg_t args[nthreads];
+    int i, rv;
+
+    /* PRVJ layout: nbuckets = 2^RADIX_BITS buckets, each covering 2^shift keys */
+    int shift = 0;
+    uint64_t subsz = 1;
+    if(use_buckets) {
+        uint64_t nbuckets = 1 << PRVJ_RADIX_BITS;
+        /* smallest shift such that nbuckets * 2^shift >= maxid+1
+           (the key domain includes the boundary key maxid) */
+        uint64_t dom = 1;
+        while((dom * nbuckets) < VJ_KEY_RANGE(maxid)) { dom <<= 1; shift++; }
+        subsz = dom;
+        alloc_bytes = nbuckets * subsz * slot + VJ_PADDING_BYTES;
+    } else {
+        alloc_bytes = VJ_KEY_RANGE(maxid) * slot + VJ_PADDING_BYTES;
+    }
+
+    uint8_t * vec = (uint8_t *) calloc(alloc_bytes, 1);
+    if(!vec) {
+        perror("vector_join: calloc failed");
+        exit(EXIT_FAILURE);
+    }
+
+    rv = pthread_barrier_init(&barrier, NULL, nthreads);
+    if(rv != 0) {
+        printf("Couldn't create the barrier\n");
+        exit(EXIT_FAILURE);
+    }
+
+    pthread_attr_init(&attr);
+    uint64_t numRthr = relR->num_tuples / nthreads;
+    uint64_t numSthr = relS->num_tuples / nthreads;
+
+    for(i = 0; i < nthreads; i++) {
+        int cpu_idx = get_cpu_id(i);
+
+        CPU_ZERO(&set);
+        CPU_SET(cpu_idx, &set);
+        pthread_attr_setaffinity_np(&attr, sizeof(cpu_set_t), &set);
+
+        args[i].tid        = i;
+        args[i].vec        = vec;
+        args[i].maxid      = maxid;
+        args[i].vlen       = slot;
+        args[i].barrier    = &barrier;
+        args[i].use_buckets= use_buckets;
+        args[i].shift      = shift;
+        args[i].subsz      = subsz;
+        args[i].nbuckets   = 1 << PRVJ_RADIX_BITS;
+
+        uint64_t r_off = (uint64_t) i * numRthr;
+        uint64_t r_cnt = (i == nthreads-1) ? (relR->num_tuples - r_off)
+                                           : numRthr;
+        slice_relation(relR, r_off, r_cnt, &args[i].relR);
+
+        uint64_t s_off = (uint64_t) i * numSthr;
+        uint64_t s_cnt = (i == nthreads-1) ? (relS->num_tuples - s_off)
+                                           : numSthr;
+        slice_relation(relS, s_off, s_cnt, &args[i].relS);
+
+        rv = pthread_create(&tid[i], &attr, vj_thread, (void *) &args[i]);
+        if(rv) {
+            printf("ERROR; return code from pthread_create() is %d\n", rv);
+            exit(-1);
+        }
+    }
+
+    int64_t result = 0;
+    for(i = 0; i < nthreads; i++) {
+        pthread_join(tid[i], NULL);
+        result += args[i].num_results;
+    }
+
+    print_vj_timing(args[0].timer1, args[0].timer2, relS->num_tuples,
+                    result, &args[0].start, &args[0].end);
+
+    /* report the vector size consumed by this algorithm */
+    fprintf(stdout, "VJ-VECTOR-SIZE-BYTES: %llu \n", vec_bytes);
+    fflush(stdout);
+
+    result_t * joinresult = (result_t *) moss_aligned_alloc(sizeof(result_t));
+    joinresult->totalresults = result;
+    joinresult->nthreads     = nthreads;
+    joinresult->resultlist   = NULL;
+
+    free(vec);
+    pthread_barrier_destroy(&barrier);
+
+    return joinresult;
+}
+
+/** \copydoc VJ_1B */
+result_t *
+VJ_1B(relation_t * relR, relation_t * relS, int nthreads)
+{
+    return vj_join_run(relR, relS, nthreads, 1);
+}
+
+/** \copydoc VJ_2B */
+result_t *
+VJ_2B(relation_t * relR, relation_t * relS, int nthreads)
+{
+    return vj_join_run(relR, relS, nthreads, 2);
+}
+
+/** \copydoc VJ_4B */
+result_t *
+VJ_4B(relation_t * relR, relation_t * relS, int nthreads)
+{
+    return vj_join_run(relR, relS, nthreads, 4);
+}
+
+/** \copydoc PRVJ_1B */
+result_t *
+PRVJ_1B(relation_t * relR, relation_t * relS, int nthreads)
+{
+    return vj_join_run(relR, relS, nthreads, 0);
+}

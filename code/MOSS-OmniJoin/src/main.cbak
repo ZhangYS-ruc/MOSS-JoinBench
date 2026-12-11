@@ -1,0 +1,471 @@
+/**
+ * @file    main.c
+ * @brief   MOSS-OmniJoin: Unified Main Entry for GPU/CPU Join Operators
+ */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include <sched.h>
+#include <stdio.h>
+#include <sys/time.h>
+#include <getopt.h>
+#include <stdlib.h>
+#include <string.h>
+#include <limits.h>
+#include <stdint.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "common/tuple_types.h"
+#include <numa.h>
+#include "common/affinity.h"
+#include "common/cpu_mapping.h"
+#include "common/generator.h"
+#include "common/perf_counters.h"
+#ifdef JOIN_RESULT_MATERIALIZE
+#include "common/tuple_buffer.h"
+#endif
+
+#include "hash/no_partitioning_join.h"
+#include "hash/parallel_radix_join.h"
+#include "hash/vector_join.h"
+#include "hash/starjoin.h"
+
+#include "smj/joincommon.h"
+#include "smj/sortmergejoin_multipass.h"
+#include "smj/sortmergejoin_multiway.h"
+#include "smj/sortmergejoin_mpsm.h"
+
+extern char * optarg;
+extern int    optind, opterr, optopt;
+
+extern int numalocalize;
+extern int nthreads;
+extern int starjoin_sf;
+extern int scalarsortflag;
+extern int scalarmergeflag;
+extern volatile int moss_sn_mode;
+
+typedef struct {
+    char name[128];
+    result_t * (*joinAlgo)(relation_t *, relation_t *, int);
+} algo_t;
+
+typedef struct {
+    algo_t * algo;
+    uint32_t nthreads;
+    uint64_t r_size;
+    uint64_t s_size;
+    uint32_t r_seed;
+    uint32_t s_seed;
+    double   skew;
+    int      nonunique_keys; 
+    int      verbose;
+    int      fullrange_keys; 
+    int      basic_numa;
+    int      numa_aware;
+    char *   perfconf;
+    char *   perfout;
+    char *   loadfileR;
+    char *   loadfileS;
+    int      sf;
+    int      scalar_sort;
+    int      scalar_merge;
+} param_t;
+
+static algo_t algos[] = {
+    {"PRO", PRO},
+    {"RJ", RJ},
+    {"PRH", PRH},
+    {"PRHO", PRHO},
+    {"NPO", NPO},
+    {"NPO_st", NPO_st}, 
+    {"VJ-1B", VJ_1B},
+    {"VJ-2B", VJ_2B},
+    {"VJ-4B", VJ_4B},
+    {"PRVJ-1B", PRVJ_1B},
+    {"starjoin-npo", STARJOIN_NPO},
+    {"starjoin-vj", STARJOIN_VJ},
+    {"starjoin-pro", STARJOIN_PRO},
+    {"m-pass", sortmergejoin_multipass},
+    {"m-way", sortmergejoin_multiway},
+    {"mpsm", sortmergejoin_mpsm},
+    {{0}, 0}
+};
+
+typedef struct {
+    uint64_t total_results;
+    volatile int ready_count;
+    volatile int start_flag;
+    uint64_t max_time_usec;
+} sn_sync_t;
+
+static inline __attribute__((always_inline)) uint64_t get_mem_kb(const char *field) {
+    FILE *f = fopen("/proc/self/status", "r");
+    uint64_t kb = 0;
+    char line[256];
+    size_t flen = strlen(field);
+    if (!f) return 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, field, flen) == 0 &&
+            sscanf(line, "%*s %llu kB", (unsigned long long *) &kb) == 1) {
+            break;
+        }
+    }
+    fclose(f);
+    return kb;
+}
+
+static inline __attribute__((always_inline)) void moss_print_timing(struct timeval *start, struct timeval *end) {
+    double diff = (end->tv_sec - start->tv_sec) + (end->tv_usec - start->tv_usec) / 1000000.0;
+    fprintf(stdout, "%.4f sec\n", diff);
+}
+
+static char* mystrdup(const char *s) {
+    char *ss = (char*) malloc(strlen(s) + 1);
+    if (ss != NULL) memcpy(ss, s, strlen(s) + 1);
+    return ss;
+}
+
+void print_version() {
+    printf("\nMOSS-OmniJoin Engine (Hash & Sort-Merge Core)\n");
+}
+
+void print_help(char *progname) {
+    printf("Usage: %s [options]\n", progname);
+}
+
+void parse_args(int argc, char **argv, param_t *cmd_params) {
+    int c, i, found;
+    static int verbose_flag = 0, nonunique_flag = 0, fullrange_flag = 0;
+    static int basic_numa = 0, numa_aware = 0, scalarsort = 0, scalarmerge = 0;
+
+    while (1) {
+        static struct option long_options[] = {
+            {"verbose",     no_argument, &verbose_flag, 1},
+            {"brief",       no_argument, &verbose_flag, 0},
+            {"non-unique",  no_argument, &nonunique_flag, 1},
+            {"full-range",  no_argument, &fullrange_flag, 1},
+            {"basic-numa",  no_argument, &basic_numa, 1},
+            {"numa-aware",  no_argument, &numa_aware, 1},
+            {"scalarsort",  no_argument, &scalarsort, 1},
+            {"scalarmerge", no_argument, &scalarmerge, 1},
+            {"help",        no_argument, 0, 'h'},
+            {"version",     no_argument, 0, 'v'},
+            {"algo",        required_argument, 0, 'a'},
+            {"nthreads",    required_argument, 0, 'n'},
+            {"perfconf",    required_argument, 0, 'p'},
+            {"r-size",      required_argument, 0, 'r'},
+            {"s-size",      required_argument, 0, 's'},
+            {"perfout",     required_argument, 0, 'o'},
+            {"r-seed",      required_argument, 0, 'x'},
+            {"s-seed",      required_argument, 0, 'y'},
+            {"skew",        required_argument, 0, 'z'},
+            {"r-file",      required_argument, 0, 'R'},
+            {"s-file",      required_argument, 0, 'S'},
+            {"sf",          required_argument, 0, 'f'},
+            {0, 0, 0, 0}
+        };
+        int option_index = 0;
+        c = getopt_long(argc, argv, "a:n:p:r:s:o:x:y:z:R:S:f:j:t:hv", long_options, &option_index);
+        if (c == -1) break;
+        switch (c) {
+            case 0: break;
+            case 'a':
+                i = 0; found = 0;
+                while (algos[i].joinAlgo) {
+                    if (strcmp(optarg, algos[i].name) == 0) {
+                        cmd_params->algo = &algos[i];
+                        found = 1; break;
+                    }
+                    i++;
+                }
+                if (!found) exit(EXIT_FAILURE);
+                break;
+            case 'h': exit(EXIT_SUCCESS);
+            case 'v': print_version(); exit(EXIT_SUCCESS);
+            case 'n': cmd_params->nthreads = atoi(optarg); break;
+            case 'p': cmd_params->perfconf = mystrdup(optarg); break;
+            case 'o': cmd_params->perfout  = mystrdup(optarg); break;
+            case 'r': cmd_params->r_size   = atol(optarg); break;
+            case 's': cmd_params->s_size   = atol(optarg); break;
+            case 'x': cmd_params->r_seed   = atoi(optarg); break;
+            case 'y': cmd_params->s_seed   = atoi(optarg); break;
+            case 'z': cmd_params->skew     = atof(optarg); break;
+            case 'R': cmd_params->loadfileR= mystrdup(optarg); break;
+            case 'S': cmd_params->loadfileS= mystrdup(optarg); break;
+            case 'f': cmd_params->sf       = atoi(optarg); break;
+            default: break;
+        }
+    }
+    cmd_params->nonunique_keys = nonunique_flag;
+    cmd_params->basic_numa     = basic_numa;
+    cmd_params->numa_aware     = numa_aware;
+    cmd_params->scalar_sort    = scalarsort;
+    cmd_params->scalar_merge   = scalarmerge;
+}
+
+/* ============================================================================
+ * [KERNEL MAGIC] 下沉到各个 Node 沙箱内部执行的高速并发生成器
+ * ============================================================================ */
+static void moss_generate_single_node(numa_relation_t *numaR, numa_relation_t *numaS, uint64_t r_size, uint64_t s_size, int t_per_node, int i, int num_nodes) {
+    srand(12345 + i);
+    
+    numaR->total_tuples = r_size;
+    numaR->num_nodes = num_nodes;
+    numaR->partitions = calloc(num_nodes, sizeof(relation_t));
+    
+    numaS->total_tuples = s_size;
+    numaS->num_nodes = num_nodes;
+    numaS->partitions = calloc(num_nodes, sizeof(relation_t));
+    
+    uint64_t r_per_node = r_size / num_nodes;
+    uint64_t s_per_node = s_size / num_nodes;
+    
+    uint64_t r_sz = (i == num_nodes - 1) ? (r_size - i * r_per_node) : r_per_node;
+    uint64_t s_sz = (i == num_nodes - 1) ? (s_size - i * s_per_node) : s_per_node;
+    
+    uint64_t chunk_align = 16;
+    uint64_t chunk_R = ((r_sz + t_per_node - 1) / t_per_node);
+    chunk_R = ((chunk_R + chunk_align - 1) / chunk_align) * chunk_align;
+    uint64_t chunk_S = ((s_sz + t_per_node - 1) / t_per_node);
+    chunk_S = ((chunk_S + chunk_align - 1) / chunk_align) * chunk_align;
+    
+    uint64_t padded_r_sz = chunk_R * t_per_node;
+    uint64_t padded_s_sz = chunk_S * t_per_node;
+    
+    numaR->partitions[i].num_tuples = padded_r_sz;
+    /* 沙箱内造数据的 64MB 护城河绝对安全，不干涉外部 Glibc Malloc */
+    numaR->partitions[i].tuples = moss_numa_alloc_onnode(padded_r_sz * sizeof(tuple_t) + 64 * 1024 * 1024, i);
+    numaS->partitions[i].num_tuples = padded_s_sz;
+    numaS->partitions[i].tuples = moss_numa_alloc_onnode(padded_s_sz * sizeof(tuple_t) + 64 * 1024 * 1024, i);
+    
+    uint64_t key_start = 1;
+    
+    for (uint64_t j = 0; j < r_sz; j++) {
+        numaR->partitions[i].tuples[j].key = key_start + j;
+        numaR->partitions[i].tuples[j].payload = key_start + j;
+    }
+    for (uint64_t j = r_sz; j < padded_r_sz; j++) {
+        numaR->partitions[i].tuples[j].key = r_sz + 1;
+        numaR->partitions[i].tuples[j].payload = 0;
+    }
+    for (uint64_t j = r_sz - 1; j > 0; j--) {
+        uint64_t idx = rand() % (j + 1);
+        tuple_t tmp = numaR->partitions[i].tuples[j];
+        numaR->partitions[i].tuples[j] = numaR->partitions[i].tuples[idx];
+        numaR->partitions[i].tuples[idx] = tmp;
+    }
+    for (uint64_t j = 0; j < s_sz; j++) {
+        numaS->partitions[i].tuples[j].key = key_start + (rand() % r_sz);
+        numaS->partitions[i].tuples[j].payload = j;
+    }
+    for (uint64_t j = s_sz; j < padded_s_sz; j++) {
+        numaS->partitions[i].tuples[j].key = r_sz + 2;
+        numaS->partitions[i].tuples[j].payload = 0;
+    }
+}
+
+/*=============================================================================
+ * MOSS-OmniJoin Main Driver
+ *===========================================================================*/
+int main(int argc, char **argv) {
+    struct timeval start, end;
+    relation_t relR, relS;
+    result_t *results;
+
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(0, &set);
+    if (sched_setaffinity(0, sizeof(set), &set) < 0) {
+        perror("sched_setaffinity");
+    }
+
+    param_t cmd_params = {0};
+    cmd_params.algo     = &algos[0]; 
+    cmd_params.nthreads = 2;
+    cmd_params.r_size   = 128000000;
+    cmd_params.s_size   = 128000000;
+    cmd_params.r_seed   = 12345;
+    cmd_params.s_seed   = 54321;
+    cmd_params.skew     = 0.0;
+
+    parse_args(argc, argv, &cmd_params);
+
+#ifdef KEY_8B
+    cmd_params.scalar_sort = 1;
+    cmd_params.scalar_merge = 1;
+#endif
+
+    scalarsortflag  = cmd_params.scalar_sort;
+    scalarmergeflag = cmd_params.scalar_merge;
+    numalocalize    = cmd_params.basic_numa;
+    nthreads        = cmd_params.nthreads;
+    
+    if (cmd_params.numa_aware) {
+        fprintf(stdout, "[INFO ] Running in NUMA-Aware Shared-Nothing Mode (OS Sandboxed).\n");
+        fprintf(stdout, "[INFO ] Forking zero-memory processes for ultra-fast parallel data generation...\n");
+        fflush(stdout);
+        
+        int num_nodes = get_num_numa_regions();
+        int t_per_node = cmd_params.nthreads / num_nodes;
+        if (t_per_node == 0) t_per_node = 1;
+        
+        /* 无需任何人为降级！全面信任 768 核 */
+        moss_sn_mode = 1; 
+
+        sn_sync_t *sync_mem = mmap(NULL, sizeof(sn_sync_t), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        sync_mem->total_results = 0;
+        sync_mem->ready_count = 0;
+        sync_mem->start_flag = 0;
+        sync_mem->max_time_usec = 0;
+        
+        for (int i = 0; i < num_nodes; i++) {
+            pid_t pid = fork();
+            if (pid < 0) exit(EXIT_FAILURE);
+            if (pid == 0) {
+                if (numa_available() >= 0) {
+                    struct bitmask *mask = numa_allocate_nodemask();
+                    if (mask) {
+                        numa_bitmask_setbit(mask, i);
+                        numa_bind(mask);
+                        numa_free_nodemask(mask);
+                    }
+                }
+                
+                numa_relation_t numaR, numaS;
+                moss_generate_single_node(&numaR, &numaS, cmd_params.r_size, cmd_params.s_size, t_per_node, i, num_nodes);
+                
+                __sync_fetch_and_add(&sync_mem->ready_count, 1);
+                while (sync_mem->start_flag == 0) { sched_yield(); }
+                
+                struct timeval t1, t2;
+                gettimeofday(&t1, NULL);
+                
+                result_t *res = cmd_params.algo->joinAlgo(&numaR.partitions[i], &numaS.partitions[i], t_per_node);
+                
+                gettimeofday(&t2, NULL);
+                uint64_t usecs = (t2.tv_sec - t1.tv_sec) * 1000000ULL + (t2.tv_usec - t1.tv_usec);
+                
+                __sync_fetch_and_add(&sync_mem->total_results, res->totalresults);
+                uint64_t current_max = sync_mem->max_time_usec;
+                while (usecs > current_max) {
+                    if (__sync_bool_compare_and_swap(&sync_mem->max_time_usec, current_max, usecs)) break;
+                    current_max = sync_mem->max_time_usec;
+                }
+                exit(0); 
+            }
+        }
+        
+        /* ============================================================================
+         * [BENCHMARK RIGOR] OS-Level Spin-Barrier (发令枪同步机制)
+         * ============================================================================ */
+        while (sync_mem->ready_count < num_nodes) { sched_yield(); }
+        
+        gettimeofday(&start, NULL);
+        sync_mem->start_flag = 1;
+        
+        for (int i = 0; i < num_nodes; i++) {
+            int status;
+            wait(&status);
+            if (WIFSIGNALED(status)) {
+                fprintf(stderr, "[FATAL] SN Node Worker crashed with Signal %d!\n", WTERMSIG(status));
+                exit(EXIT_FAILURE);
+            }
+            if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
+                fprintf(stderr, "[FATAL] SN Node Worker refused to execute (Exit Code %d)!\n", WEXITSTATUS(status));
+                exit(EXIT_FAILURE);
+            }
+        }
+        
+        gettimeofday(&end, NULL);
+        moss_sn_mode = 0;
+        
+        double compute_sec = sync_mem->max_time_usec / 1000000.0;
+        double global_tps = (cmd_params.r_size) / compute_sec;
+        
+        fprintf(stdout, "[INFO ] SN Data Sharding Complete: R=%llu, S=%llu.\n", (unsigned long long)cmd_params.r_size, (unsigned long long)cmd_params.s_size);
+        fprintf(stdout, "[INFO ] SN-Join Output Cardinality = %llu.\n", (unsigned long long)sync_mem->total_results);
+        
+        fprintf(stdout, "\n======================================================\n");
+        fprintf(stdout, "[STAT ] >>> TRUE GLOBAL PERFORMANCE (SN-MODE) <<<\n");
+        fprintf(stdout, "[STAT ] ALGO WRAPPER WALL-CLOCK: %.4f sec\n", compute_sec);
+        fprintf(stdout, "[STAT ] GLOBAL THROUGHPUT      : %.2f Tuples/sec\n", global_tps);
+        fprintf(stdout, "======================================================\n\n");
+        
+        fprintf(stdout, "[INFO ] SN-Join Total Wall-Clock Time (Includes OS Wait) = ");
+        moss_print_timing(&start, &end);
+        
+        munmap(sync_mem, sizeof(sn_sync_t));
+        return 0;
+    }
+
+    int is_starjoin = (strncmp(cmd_params.algo->name, "starjoin", 8) == 0);
+    if (is_starjoin) {
+        results = cmd_params.algo->joinAlgo(NULL, NULL, cmd_params.nthreads);
+        printf("[INFO ] StarJoin Results = %llu. DONE.\n", (unsigned long long)results->totalresults);
+        free(results);
+        return 0;
+    }
+
+    fprintf(stdout, "[INFO ] Creating Relation R: %.2lf MiB, %llu tuples... ",
+            (double) sizeof(tuple_t) * cmd_params.r_size / (1024.0 * 1024.0),
+            (unsigned long long)cmd_params.r_size);
+    fflush(stdout);
+    seed_generator(cmd_params.r_seed);
+    gettimeofday(&start, NULL);
+    parallel_create_relation(&relR, cmd_params.r_size, cmd_params.nthreads, cmd_params.r_size);
+    gettimeofday(&end, NULL);
+    moss_print_timing(&start, &end);
+
+    fprintf(stdout, "[INFO ] Creating Relation S: %.2lf MiB, %llu tuples... ",
+            (double) sizeof(tuple_t) * cmd_params.s_size / (1024.0 * 1024.0),
+            (unsigned long long)cmd_params.s_size);
+    fflush(stdout);
+    seed_generator(cmd_params.s_seed);
+    gettimeofday(&start, NULL);
+    parallel_create_relation(&relS, cmd_params.s_size, cmd_params.nthreads, cmd_params.r_size);
+    gettimeofday(&end, NULL);
+    moss_print_timing(&start, &end);
+
+    fprintf(stdout, "[INFO ] Running Join Algorithm: %s (%d threads)\n", 
+            cmd_params.algo->name, cmd_params.nthreads);
+    
+        /* [KERNEL DEFENSE] Global AVX Safety Padding (64MB)
+     * ETH's generators allocate exact sizes. We MUST append physical 
+     * padding to prevent AVX load instructions from crashing at the array boundary. */
+    tuple_t * safe_R = (tuple_t *) moss_aligned_alloc(cmd_params.r_size * sizeof(tuple_t) + 64 * 1024 * 1024);
+    memcpy(safe_R, relR.tuples, cmd_params.r_size * sizeof(tuple_t));
+    relR.tuples = safe_R;
+    
+    tuple_t * safe_S = (tuple_t *) moss_aligned_alloc(cmd_params.s_size * sizeof(tuple_t) + 64 * 1024 * 1024);
+    memcpy(safe_S, relS.tuples, cmd_params.s_size * sizeof(tuple_t));
+    relS.tuples = safe_S;
+
+    gettimeofday(&start, NULL);
+    results = cmd_params.algo->joinAlgo(&relR, &relS, cmd_params.nthreads);
+    gettimeofday(&end, NULL);
+
+    fprintf(stdout, "[INFO ] Join Output Cardinality = %llu.\n", (unsigned long long)results->totalresults);
+    fprintf(stdout, "[INFO ] Join Total Compute Time (Wall-Clock) = ");
+    moss_print_timing(&start, &end);
+
+    {
+        uint64_t vmpeak_kb = get_mem_kb("VmPeak");
+        uint64_t vmrss_kb  = get_mem_kb("VmRSS");
+        uint64_t data_bytes = (cmd_params.r_size + cmd_params.s_size) * sizeof(tuple_t);
+        
+        fprintf(stdout, "------------------------------------------------------\n");
+        fprintf(stdout, "[STAT ] TOTAL-MEM-USE-MB: %.2lf\n", (double) vmpeak_kb / 1024.0);
+        fprintf(stdout, "[STAT ] MEM-RSS-MB:       %.2lf\n", (double) vmrss_kb / 1024.0);
+        fprintf(stdout, "[STAT ] MEM-UTILIZATION:  %.4lf\n", 
+                data_bytes > 0 ? ((double) vmpeak_kb * 1024.0 / (double) data_bytes) : 0.0);
+        fprintf(stdout, "------------------------------------------------------\n");
+        fflush(stdout);
+    }
+
+    /* OS Bulk Teardown，截断 manual free() 链，消除析构错误 */
+    exit(0);
+}

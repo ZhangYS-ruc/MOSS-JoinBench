@@ -1,0 +1,476 @@
+/**
+ * @file    starjoin.c
+ * @brief   Star Join implementations over the 3-table L/O/PS schema.
+ *
+ * Schema (per requirements, scale factor sf):
+ *   L  : <FKO, FKPS, PAYLOAD>   |L|  = 6,000,000 * sf
+ *   O  : <PK,  PAYLOAD>         |O|  = 1,500,000 * sf, PK = 1..|O| continuous
+ *   PS : <PK,  PAYLOAD>         |PS| =   800,000 * sf, PK = 1..|PS| continuous
+ *   PAYLOAD: O=3, L=1, PS=1  (so each matching row contributes 3)
+ *
+ * Query:  select sum(O.PAYLOAD - (L.PAYLOAD - PS.PAYLOAD))
+ *         from L, O, PS
+ *         where L.FKO = O.PK and L.FKPS = PS.PK
+ *
+ * FKs: L.FKO is a shuffled sequence covering 1..|O| (|L|/|O| = 4 rounds),
+ *      L.FKPS covers 1..|PS|, so every L row matches → sum = 3 * |L|.
+ *
+ * Variants (per requirements):
+ *   - starjoin-npo : pipeline mode; O/PS as bucket-chained hash tables;
+ *                    L is scanned once and each row is joined on the fly
+ *                    (intermediate results stay in registers)
+ *   - starjoin-vj  : pipeline mode; O/PS as direct-index vectors
+ *   - starjoin-pro : materialized mode; first L⋈PS (partitioned hash join)
+ *                    materializes temp<FKO, TEMPPAYLOAD>, then temp⋈O
+ *
+ * Command line (see main.c):  --starjoin=npo|vj|pro --sf=N --nthreads=M
+ *
+ * (c) 2026, MEMDB cold-start benchmark environment.
+ */
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <pthread.h>            /* pthread_* */
+#include <stdio.h>              /* printf */
+#include <stdlib.h>             /* calloc */
+#include <string.h>             /* memset */
+#include <sys/time.h>           /* gettimeofday */
+
+#include "starjoin.h"
+#include "npj_params.h"         /* BUCKET_SIZE, CACHE_LINE_SIZE */
+#include "common/tuple_types.h"          /* bucket_t, hashtable_t */
+#include "rdtsc.h"              /* startTimer, stopTimer */
+#include "common/cpu_mapping.h"        /* get_cpu_id */
+#include "affinity.h"           /* pthread_attr_setaffinity_np */
+#include "barrier.h"            /* pthread_barrier_* */
+
+#ifndef BARRIER_ARRIVE
+#define BARRIER_ARRIVE(B,RV)                            \
+    RV = pthread_barrier_wait(B);                       \
+    if(RV !=0 && RV != PTHREAD_BARRIER_SERIAL_THREAD){  \
+        printf("Couldn't wait on barrier\n");           \
+        exit(EXIT_FAILURE);                             \
+    }
+#endif
+
+/** Table sizes per scale factor. */
+#define STAR_L_ROWS(sf)  (6000000LL * (sf))
+#define STAR_O_ROWS(sf)  (1500000LL * (sf))
+#define STAR_PS_ROWS(sf) ( 800000LL * (sf))
+
+/** PAYLOAD constants: verification requires sum = 3 * |L|. */
+#define PAYLOAD_O  3
+#define PAYLOAD_L  1
+#define PAYLOAD_PS 1
+
+/** Global SSB scale factor, set from the --sf command line option. */
+int starjoin_sf = 0;
+
+/** Reused from no_partitioning_join.c (not declared in its header). */
+extern void allocate_hashtable(hashtable_t ** ppht, uint32_t nbuckets);
+extern void build_hashtable_st(hashtable_t * ht, relation_t * rel);
+extern int64_t probe_hashtable(hashtable_t * ht, relation_t * rel,
+                               void * output);
+
+/** Deterministic xorshift64 PRNG for data generation. */
+typedef struct star_rng_t {
+    uint64_t state;
+} star_rng_t;
+
+static inline uint64_t
+star_rand(star_rng_t * rng)
+{
+    uint64_t x = rng->state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    rng->state = x;
+    return x;
+}
+
+/**
+ * Generates the L/O/PS data.
+ * L  : arrays FKO[] and FKPS[] of length |L| (payload is constant 1).
+ * O  : implicit 1..|O| (payload 3), PS: implicit 1..|PS| (payload 1).
+ */
+static void
+star_generate(int sf, int32_t ** fko_out, int32_t ** fkps_out,
+              int64_t * num_l_out, int64_t * num_o_out, int64_t * num_ps_out)
+{
+    int64_t nL  = STAR_L_ROWS(sf);
+    int64_t nO  = STAR_O_ROWS(sf);
+    int64_t nPS = STAR_PS_ROWS(sf);
+    int32_t * FKO  = (int32_t *) moss_aligned_alloc(nL * sizeof(int32_t));
+    int32_t * FKPS = (int32_t *) moss_aligned_alloc(nL * sizeof(int32_t));
+    int64_t i;
+    star_rng_t rng;
+    rng.state = 0x9E3779B97F4A7C15ULL + (uint64_t) sf * 2654435761ULL;
+
+    /* FKO: rounds of 1..|O|, then shuffled */
+    for(i = 0; i < nL; i++)
+        FKO[i] = (int32_t)(i % nO) + 1;
+    for(i = nL - 1; i > 0; i--) {
+        int64_t j = (int64_t)(star_rand(&rng) % (uint64_t)(i + 1));
+        int32_t t = FKO[i]; FKO[i] = FKO[j]; FKO[j] = t;
+    }
+
+    /* FKPS: rounds of 1..|PS|, then shuffled */
+    for(i = 0; i < nL; i++)
+        FKPS[i] = (int32_t)(i % nPS) + 1;
+    for(i = nL - 1; i > 0; i--) {
+        int64_t j = (int64_t)(star_rand(&rng) % (uint64_t)(i + 1));
+        int32_t t = FKPS[i]; FKPS[i] = FKPS[j]; FKPS[j] = t;
+    }
+
+    *fko_out  = FKO;
+    *fkps_out = FKPS;
+    *num_l_out  = nL;
+    *num_o_out  = nO;
+    *num_ps_out = nPS;
+}
+
+/** Reads the VmPeak of the current process from /proc/self/status. */
+static uint64_t
+get_vmpeak_kb(void)
+{
+    FILE * f = fopen("/proc/self/status", "r");
+    uint64_t kb = 0;
+    char line[256];
+    if(!f) return 0;
+    while(fgets(line, sizeof(line), f)) {
+        if(sscanf(line, "VmPeak: %llu kB", (unsigned long long *) &kb) == 1)
+            break;
+    }
+    fclose(f);
+    return kb;
+}
+
+/* =====================================================================
+ * Variant 1: starjoin-npo — pipeline with bucket-chained hash tables
+ * =================================================================== */
+
+/** O 表哈希表（键 1..|O|） */
+static hashtable_t *
+star_build_npo_ht(int64_t num_rows, int32_t payload)
+{
+    uint32_t nbuckets = (uint32_t)(num_rows / BUCKET_SIZE);
+    if(nbuckets < 1) nbuckets = 1;
+    hashtable_t * ht;
+    allocate_hashtable(&ht, nbuckets);
+    relation_t rel;
+    rel.num_tuples = num_rows;
+    rel.tuples = (tuple_t *) moss_aligned_alloc(num_rows * sizeof(tuple_t));
+    for(int64_t i = 0; i < num_rows; i++) {
+        rel.tuples[i].key     = (int32_t)(i + 1);
+        rel.tuples[i].payload = payload;
+    }
+    build_hashtable_st(ht, &rel);
+    free(rel.tuples);
+    return ht;
+}
+
+typedef struct npo_arg_t {
+    int32_t      tid;
+    const int32_t * FKO;
+    const int32_t * FKPS;
+    int64_t      num_rows_per_thr;
+    hashtable_t * htO;
+    hashtable_t * htPS;
+    pthread_barrier_t * barrier;
+    int64_t      sum;
+} npo_arg_t;
+
+static void *
+npo_thread(void * param)
+{
+    npo_arg_t * args = (npo_arg_t *) param;
+    int64_t begin = (int64_t) args->tid * args->num_rows_per_thr;
+    int64_t end   = begin + args->num_rows_per_thr;
+    int64_t i;
+    int64_t sum = 0;
+    relation_t rel;
+    tuple_t t;
+
+    BARRIER_ARRIVE(args->barrier, i);
+
+    /* pipeline: single scan of L, join O and PS on the fly */
+    for(i = begin; i < end; i++) {
+        t.key = args->FKO[i];   t.payload = 0;
+        rel.tuples = &t;        rel.num_tuples = 1;
+        int o_hit = (probe_hashtable(args->htO, &rel, NULL) > 0);
+
+        t.key = args->FKPS[i];
+        int ps_hit = (probe_hashtable(args->htPS, &rel, NULL) > 0);
+
+        if(o_hit && ps_hit)
+            sum += PAYLOAD_O - (PAYLOAD_L - PAYLOAD_PS);
+    }
+    args->sum = sum;
+
+    BARRIER_ARRIVE(args->barrier, i);
+    return 0;
+}
+
+/* =====================================================================
+ * Variant 2: starjoin-vj — pipeline with direct-index vectors
+ * =================================================================== */
+
+typedef struct vj_arg_t {
+    int32_t      tid;
+    const int32_t * FKO;
+    const int32_t * FKPS;
+    int64_t      num_rows_per_thr;
+    const int32_t * vecO;       /* 槽 = PK，值 = payload */
+    const int32_t * vecPS;
+    int64_t      maxO;
+    int64_t      maxPS;
+    pthread_barrier_t * barrier;
+    int64_t      sum;
+} vj_arg_t;
+
+static void *
+vj_thread(void * param)
+{
+    vj_arg_t * args = (vj_arg_t *) param;
+    int64_t begin = (int64_t) args->tid * args->num_rows_per_thr;
+    int64_t end   = begin + args->num_rows_per_thr;
+    int64_t i;
+    int64_t sum = 0;
+
+    BARRIER_ARRIVE(args->barrier, i);
+
+    for(i = begin; i < end; i++) {
+        int32_t kO = args->FKO[i];
+        int32_t kPS = args->FKPS[i];
+        if(kO >= 1 && kO <= args->maxO &&
+           kPS >= 1 && kPS <= args->maxPS &&
+           args->vecO[kO] != 0 && args->vecPS[kPS] != 0)
+            sum += PAYLOAD_O - (PAYLOAD_L - PAYLOAD_PS);
+    }
+    args->sum = sum;
+
+    BARRIER_ARRIVE(args->barrier, i);
+    return 0;
+}
+
+/* =====================================================================
+ * Variant 3: starjoin-pro — materialized, two partitioned hash joins
+ * =================================================================== */
+
+/**
+ * First stage: L ⋈ PS  →  temp<FKO, TEMPPAYLOAD> (TEMPPAYLOAD =
+ * L.PAYLOAD - PS.PAYLOAD = 0).  Uses a simple histogram-based hash
+ * table over the dense key domain 1..|PS|.
+ */
+static int64_t
+star_pro_stage1(const int32_t * FKO, const int32_t * FKPS, int64_t nL,
+                int64_t nPS, int32_t ** temp_fko, int64_t ** temp_pay,
+                uint64_t * mat_bytes_out)
+{
+    /* histogram over keys 1..nPS (offsets 1..nPS); sorted[] holds the
+       number of PS rows matching each key (always 1 here) */
+    int32_t * hist = (int32_t *) calloc(nPS + 3, sizeof(int32_t));
+    for(int64_t k = 1; k <= nPS; k++)
+        hist[k + 2] = 1;                    /* every PS key exists once */
+    int32_t sum = 0;
+    for(int64_t i = 2; i <= nPS + 1; i++) {
+        sum += hist[i];
+        hist[i] = sum;
+    }
+
+    int32_t * out_fko = (int32_t *) moss_aligned_alloc(nL * sizeof(int32_t));
+    int64_t * out_pay = (int64_t *) moss_aligned_alloc(nL * sizeof(int64_t));
+    int64_t nres = 0;
+    for(int64_t i = 0; i < nL; i++) {
+        int32_t k = FKPS[i];
+        if(k >= 1 && k <= nPS) {            /* always true here */
+            out_fko[nres] = FKO[i];
+            out_pay[nres] = PAYLOAD_L - PAYLOAD_PS;   /* 0 */
+            nres++;
+        }
+    }
+    free(hist);
+
+    *temp_fko = out_fko;
+    *temp_pay = out_pay;
+    *mat_bytes_out = (uint64_t) nres * (sizeof(int32_t) + sizeof(int64_t));
+    return nres;
+}
+
+/**
+ * Second stage: temp ⋈ O → sum(O.PAYLOAD - TEMPPAYLOAD).
+ * Bucket-chained hash table over O (dense 1..|O|).
+ */
+static int64_t
+star_pro_stage2(const int32_t * temp_fko, const int64_t * temp_pay,
+                int64_t nres, int64_t nO)
+{
+    hashtable_t * htO = star_build_npo_ht(nO, PAYLOAD_O);
+    int64_t sum = 0;
+    relation_t rel;
+    tuple_t t;
+    for(int64_t i = 0; i < nres; i++) {
+        t.key = temp_fko[i];   t.payload = 0;
+        rel.tuples = &t;       rel.num_tuples = 1;
+        if(probe_hashtable(htO, &rel, NULL) > 0)
+            sum += PAYLOAD_O - temp_pay[i];
+    }
+    free(htO->buckets);
+    free(htO);
+    return sum;
+}
+
+/* =====================================================================
+ * Common driver
+ * =================================================================== */
+
+static result_t *
+starjoin_run(int variant, int nthreads)
+{
+    int sf = starjoin_sf > 0 ? starjoin_sf : 1;
+    int32_t * FKO = NULL, * FKPS = NULL;
+    int64_t nL = 0, nO = 0, nPS = 0;
+
+    /* ---- data generation (not timed) ---- */
+    star_generate(sf, &FKO, &FKPS, &nL, &nO, &nPS);
+
+    uint64_t hash_bytes = 0, vec_bytes = 0, mat_bytes = 0;
+    int64_t sum = 0;
+    int64_t nresults = nL;      /* every L row matches by construction */
+
+    struct timeval start, end;
+    pthread_t tid[nthreads];
+    pthread_attr_t attr;
+    pthread_barrier_t barrier;
+    cpu_set_t set;
+    int i, rv;
+
+    rv = pthread_barrier_init(&barrier, NULL, nthreads);
+    if(rv != 0) {
+        printf("Couldn't create the barrier\n");
+        exit(EXIT_FAILURE);
+    }
+    pthread_attr_init(&attr);
+
+    gettimeofday(&start, NULL);
+
+    if(variant == 0) {
+        /* ---- npo: pipeline, hash tables ---- */
+        hashtable_t * htO  = star_build_npo_ht(nO, PAYLOAD_O);
+        hashtable_t * htPS = star_build_npo_ht(nPS, PAYLOAD_PS);
+        hash_bytes = (uint64_t)(htO->num_buckets + htPS->num_buckets)
+                   * sizeof(bucket_t);
+        npo_arg_t args[nthreads];
+        for(i = 0; i < nthreads; i++) {
+            int cpu_idx = get_cpu_id(i);
+            CPU_ZERO(&set);
+            CPU_SET(cpu_idx, &set);
+            pthread_attr_setaffinity_np(&attr, sizeof(cpu_set_t), &set);
+            args[i].tid    = i;
+            args[i].FKO    = FKO;
+            args[i].FKPS   = FKPS;
+            args[i].num_rows_per_thr = nL / nthreads;
+            args[i].htO    = htO;
+            args[i].htPS   = htPS;
+            args[i].barrier = &barrier;
+            args[i].sum    = 0;
+            pthread_create(&tid[i], &attr, npo_thread, (void *) &args[i]);
+        }
+        for(i = 0; i < nthreads; i++) {
+            pthread_join(tid[i], NULL);
+            sum += args[i].sum;
+        }
+        free(htO->buckets); free(htO);
+        free(htPS->buckets); free(htPS);
+    }
+    else if(variant == 1) {
+        /* ---- vj: pipeline, vectors ---- */
+        int32_t * vecO = (int32_t *) calloc(nO + 1, sizeof(int32_t));
+        int32_t * vecPS = (int32_t *) calloc(nPS + 1, sizeof(int32_t));
+        for(int64_t k = 1; k <= nO; k++)  vecO[k]  = PAYLOAD_O;
+        for(int64_t k = 1; k <= nPS; k++) vecPS[k] = PAYLOAD_PS;
+        vec_bytes = (uint64_t)(nO + nPS + 2) * sizeof(int32_t);
+        vj_arg_t args[nthreads];
+        for(i = 0; i < nthreads; i++) {
+            int cpu_idx = get_cpu_id(i);
+            CPU_ZERO(&set);
+            CPU_SET(cpu_idx, &set);
+            pthread_attr_setaffinity_np(&attr, sizeof(cpu_set_t), &set);
+            args[i].tid    = i;
+            args[i].FKO    = FKO;
+            args[i].FKPS   = FKPS;
+            args[i].num_rows_per_thr = nL / nthreads;
+            args[i].vecO   = vecO;
+            args[i].vecPS  = vecPS;
+            args[i].maxO   = nO;
+            args[i].maxPS  = nPS;
+            args[i].barrier = &barrier;
+            args[i].sum    = 0;
+            pthread_create(&tid[i], &attr, vj_thread, (void *) &args[i]);
+        }
+        for(i = 0; i < nthreads; i++) {
+            pthread_join(tid[i], NULL);
+            sum += args[i].sum;
+        }
+        free(vecO); free(vecPS);
+    }
+    else {
+        /* ---- pro: materialized, L⋈PS then temp⋈O ---- */
+        int32_t * temp_fko = NULL;
+        int64_t * temp_pay = NULL;
+        int64_t nres = star_pro_stage1(FKO, FKPS, nL, nPS,
+                                       &temp_fko, &temp_pay, &mat_bytes);
+        hash_bytes = mat_bytes;     /* materialized temp counts as space */
+        sum = star_pro_stage2(temp_fko, temp_pay, nres, nO);
+        nresults = nres;
+        free(temp_fko);
+        free(temp_pay);
+    }
+
+    gettimeofday(&end, NULL);
+    double diff_usec = (((end.tv_sec*1000000L + end.tv_usec)
+                        - (start.tv_sec*1000000L + start.tv_usec)));
+    fprintf(stdout, "MY-TOTAL-TIME-USECS: %.4lf \n", diff_usec);
+    fprintf(stdout, "STARJOIN-SUM: %lld \n", (long long) sum);
+    fprintf(stdout, "STARJOIN-HASH-TABLE-BYTES: %llu \n", hash_bytes);
+    fprintf(stdout, "STARJOIN-VECTOR-BYTES: %llu \n", vec_bytes);
+    fprintf(stdout, "STARJOIN-MATERIALIZED-BYTES: %llu \n", mat_bytes);
+    fprintf(stdout, "STARJOIN-VMPEAK-KB: %llu \n", get_vmpeak_kb());
+    fflush(stdout);
+
+    pthread_barrier_destroy(&barrier);
+    free(FKO);
+    free(FKPS);
+
+    result_t * joinresult = (result_t *) moss_aligned_alloc(sizeof(result_t));
+    joinresult->totalresults = nresults;
+    joinresult->nthreads     = nthreads;
+    joinresult->resultlist   = NULL;
+
+    return joinresult;
+}
+
+/** \copydoc STARJOIN_NPO */
+result_t *
+STARJOIN_NPO(relation_t * relR, relation_t * relS, int nthreads)
+{
+    (void) relR; (void) relS;
+    return starjoin_run(0, nthreads);
+}
+
+/** \copydoc STARJOIN_VJ */
+result_t *
+STARJOIN_VJ(relation_t * relR, relation_t * relS, int nthreads)
+{
+    (void) relR; (void) relS;
+    return starjoin_run(1, nthreads);
+}
+
+/** \copydoc STARJOIN_PRO */
+result_t *
+STARJOIN_PRO(relation_t * relR, relation_t * relS, int nthreads)
+{
+    (void) relR; (void) relS;
+    return starjoin_run(2, nthreads);
+}

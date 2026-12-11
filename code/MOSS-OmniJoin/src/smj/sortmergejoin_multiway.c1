@@ -1,0 +1,395 @@
+/**
+ * @file    sortmergejoin_multiway.c
+ * @brief   m-way sort-merge-join algorithm with multi-way merging.
+ */
+
+#include <stdlib.h> 
+#include <math.h>   
+#include <string.h>
+#include <stdio.h>
+#include <sys/time.h>
+
+#include "rdtsc.h"              
+#include "barrier.h"            
+#include "common/cpu_mapping.h" 
+
+#include "sortmergejoin_multiway.h"
+#include "smj/joincommon.h"
+#include "smj/partition.h"  
+#include "smj/avxsort.h"    
+#include "smj/scalarsort.h" 
+#include "smj/avx_multiwaymerge.h"         
+#include "scalar_multiwaymerge.h"      
+#include "merge.h" 
+
+#ifndef CACHE_LINE_SIZE
+#define CACHE_LINE_SIZE 64
+#endif
+
+#define TUPLESPERCACHELINE (CACHE_LINE_SIZE/sizeof(tuple_t))
+#define ALIGN_NUMTUPLES(N) ((N+TUPLESPERCACHELINE-1) & ~(TUPLESPERCACHELINE-1))
+
+#ifndef MWAY_MERGE_BUFFER_SIZE
+#define MWAY_MERGE_BUFFER_SIZE (4*1024*1024) 
+#endif
+
+extern volatile int moss_sn_mode;
+
+static inline void* safe_alloc_aligned(size_t size) {
+    if (size == 0) size = 64; 
+    void *p = NULL;
+    if(posix_memalign(&p, 64, size) != 0) return NULL;
+    return p;
+}
+
+#define MAX_AVX_FANIN 64
+
+static uint32_t get_pow2(uint32_t n) {
+    if (n <= 2) return 2;
+    if (n <= 4) return 4;
+    if (n <= 8) return 8;
+    if (n <= 16) return 16;
+    if (n <= 32) return 32;
+    return 64;
+}
+
+static void safe_cascaded_merge(tuple_t * out, relation_t ** parts, uint32_t nparts, tuple_t * buf, uint32_t buf_sz, int is_scalar) {
+    relation_t ** valid_parts = (relation_t **) malloc(nparts * sizeof(relation_t *));
+    uint32_t valid_nparts = 0;
+    
+    for (uint32_t i = 0; i < nparts; i++) {
+        if (parts[i]->num_tuples > 0) valid_parts[valid_nparts++] = parts[i];
+    }
+
+    if (valid_nparts == 0) {
+        free(valid_parts);
+        return;
+    }
+    
+    if (valid_nparts == 1) {
+        memcpy(out, valid_parts[0]->tuples, valid_parts[0]->num_tuples * sizeof(tuple_t));
+        free(valid_parts);
+        return;
+    }
+
+    if (valid_nparts == 2) {
+        if (is_scalar) scalar_merge_tuples(valid_parts[0]->tuples, valid_parts[1]->tuples, out, valid_parts[0]->num_tuples, valid_parts[1]->num_tuples);
+        else           avx_merge_tuples(valid_parts[0]->tuples, valid_parts[1]->tuples, out, valid_parts[0]->num_tuples, valid_parts[1]->num_tuples);
+        free(valid_parts);
+        return;
+    }
+
+    if (valid_nparts <= MAX_AVX_FANIN) {
+        uint32_t p2 = get_pow2(valid_nparts);
+        relation_t ** padded_parts = (relation_t **) malloc(p2 * sizeof(relation_t *));
+        for(uint32_t i=0; i<valid_nparts; i++) padded_parts[i] = valid_parts[i];
+        
+        relation_t * dummies = (relation_t *) calloc(p2, sizeof(relation_t));
+        tuple_t ** dummy_ptrs = (tuple_t **) calloc(p2, sizeof(tuple_t *));
+        
+        /* [KERNEL DEFENSE] 彻底切断共享内存踩踏！
+         * 为每一个幽灵分区分配绝对独立的内存块，杜绝 AVX 汇编并发游标修改引发的缓存行失效与数据倒灌！*/
+        for(uint32_t i=valid_nparts; i<p2; i++) {
+            dummy_ptrs[i] = (tuple_t *) safe_alloc_aligned(16 * sizeof(tuple_t));
+            memset(dummy_ptrs[i], 0x7F, 16 * sizeof(tuple_t));
+            dummies[i].tuples = dummy_ptrs[i];
+            dummies[i].num_tuples = 8; 
+            padded_parts[i] = &dummies[i];
+        }
+        
+        if (is_scalar) scalar_multiway_merge(out, padded_parts, p2, buf, buf_sz);
+        else           avx_multiway_merge(out, padded_parts, p2, buf, buf_sz);
+        
+        for(uint32_t i=valid_nparts; i<p2; i++) free(dummy_ptrs[i]);
+        free(dummy_ptrs);
+        free(dummies);
+        free(padded_parts);
+        free(valid_parts);
+        return;
+    }
+    
+    uint32_t num_batches = (valid_nparts + MAX_AVX_FANIN - 1) / MAX_AVX_FANIN;
+    relation_t * batch_results = (relation_t *) calloc(num_batches, sizeof(relation_t));
+    relation_t ** batch_ptrs = (relation_t **) calloc(num_batches, sizeof(relation_t *));
+    tuple_t ** orig_ptrs = (tuple_t **) calloc(num_batches, sizeof(tuple_t *));
+    
+    for (uint32_t b = 0; b < num_batches; b++) {
+        uint32_t b_start = b * MAX_AVX_FANIN;
+        uint32_t b_end = b_start + MAX_AVX_FANIN;
+        if (b_end > valid_nparts) b_end = valid_nparts;
+        uint32_t b_len = b_end - b_start;
+        
+        uint64_t b_tuples = 0;
+        for (uint32_t k = b_start; k < b_end; k++) b_tuples += valid_parts[k]->num_tuples;
+        
+        tuple_t * b_out = (tuple_t *) safe_alloc_aligned((b_tuples + 1024) * sizeof(tuple_t) + 65536);
+        orig_ptrs[b] = b_out; 
+        
+        safe_cascaded_merge(b_out, valid_parts + b_start, b_len, buf, buf_sz, is_scalar);
+        
+        memset(b_out + b_tuples, 0x7F, 16 * sizeof(tuple_t));
+        
+        batch_results[b].tuples = b_out;
+        batch_results[b].num_tuples = b_tuples; 
+        batch_ptrs[b] = &batch_results[b];
+    }
+    
+    safe_cascaded_merge(out, batch_ptrs, num_batches, buf, buf_sz, is_scalar);
+    
+    for (uint32_t b = 0; b < num_batches; b++) free(orig_ptrs[b]); 
+    free(orig_ptrs);
+    free(batch_results);
+    free(batch_ptrs);
+    free(valid_parts);
+}
+
+void * sortmergejoin_multiway_thread(void * param);
+
+result_t * sortmergejoin_multiway(relation_t * relR, relation_t * relS, int nthreads) {
+    return sortmergejoin_initrun(relR, relS, nthreads, sortmergejoin_multiway_thread);
+}
+
+int numa_shuffle_strategy(int my_tid, int i, int nthreads) { return (my_tid + i) % nthreads; }
+
+void * sortmergejoin_multiway_thread(void * param) {
+    arg_t * args   = (arg_t*) param;
+    int32_t my_tid = args->my_tid;
+    int i, rv;
+
+    relation_t relR, relS, tmpR, tmpS;
+    relR.tuples     = args->relR;
+    relR.num_tuples = args->numR;
+    relS.tuples     = args->relS;
+    relS.num_tuples = args->numS;
+
+    uint64_t safe_local_pad = 4 * 1024 * 1024;
+    tuple_t * safe_tmpR_tuples = (tuple_t *) safe_alloc_aligned(args->numR * sizeof(tuple_t) + safe_local_pad);
+    tuple_t * safe_tmpS_tuples = (tuple_t *) safe_alloc_aligned(args->numS * sizeof(tuple_t) + safe_local_pad);
+    if (!safe_tmpR_tuples || !safe_tmpS_tuples) exit(EXIT_FAILURE);
+    
+    tmpR.tuples = safe_tmpR_tuples; tmpR.num_tuples = args->numR;
+    tmpS.tuples = safe_tmpS_tuples; tmpS.num_tuples = args->numS;
+
+#ifdef PERF_COUNTERS
+    if(my_tid == 0) { PCM_initPerformanceMonitor(NULL, NULL); PCM_start(); }
+    BARRIER_ARRIVE(args->barrier, rv);
+#endif
+    BARRIER_ARRIVE(args->barrier, rv);
+    if(my_tid == 0) {
+        gettimeofday(&args->start, NULL);
+        startTimer(&args->part); startTimer(&args->sort);
+        startTimer(&args->mergedelta); startTimer(&args->merge); startTimer(&args->join);
+    }
+
+    relation_t * partsR_mem = (relation_t *) calloc(PARTFANOUT, sizeof(relation_t));
+    relation_t * partsS_mem = (relation_t *) calloc(PARTFANOUT, sizeof(relation_t));
+    relation_t ** partsR = (relation_t **) calloc(PARTFANOUT, sizeof(relation_t *));
+    relation_t ** partsS = (relation_t **) calloc(PARTFANOUT, sizeof(relation_t *));
+    for(i = 0; i < PARTFANOUT; i++) { partsR[i] = &partsR_mem[i]; partsS[i] = &partsS_mem[i]; }
+
+    uint64_t total_tuples = relR.num_tuples;
+    if (moss_sn_mode) total_tuples *= args->nthreads;
+    
+    int bitshift = 0;
+    if (total_tuples > 0) {
+        bitshift = ceil(log2((double)total_tuples));
+        if(args->nthreads == 1) bitshift = bitshift - NRADIXBITS + 1;
+        else                    bitshift = bitshift - NRADIXBITS - 2;
+    }
+    if (bitshift < 0) bitshift = 0;
+
+    partition_relation_optimized(partsR, &relR, &tmpR, NRADIXBITS, bitshift);
+    partition_relation_optimized(partsS, &relS, &tmpS, NRADIXBITS, bitshift);
+
+    BARRIER_ARRIVE(args->barrier, rv);
+    if(my_tid == 0) stopTimer(&args->part);
+
+    args->threadrelchunks[my_tid] = (relationpair_t *) safe_alloc_aligned(PARTFANOUT * sizeof(relationpair_t));
+
+    uint64_t max_padded_R = args->numR + PARTFANOUT * 32 + 1024;
+    uint64_t max_padded_S = args->numS + PARTFANOUT * 32 + 1024;
+    tuple_t * safe_sorted_R = (tuple_t *) safe_alloc_aligned(max_padded_R * sizeof(tuple_t));
+    tuple_t * safe_sorted_S = (tuple_t *) safe_alloc_aligned(max_padded_S * sizeof(tuple_t));
+
+    tuple_t * thread_sort_buf = (tuple_t *) safe_alloc_aligned(1024 * 1024 * sizeof(tuple_t));
+
+    uint64_t ntuples_per_part;
+    uint64_t offset = 0;
+    for(i = 0; i < PARTFANOUT; i++) {
+        tuple_t * outptr = (safe_sorted_R + offset);
+        ntuples_per_part = partsR[i]->num_tuples;
+
+        if (ntuples_per_part > 0) {
+            uint32_t aligned_len = ALIGN_NUMTUPLES(ntuples_per_part);
+            if (aligned_len > 1024 * 1024) { printf("FATAL Skew!\n"); exit(1); }
+            
+            memcpy(thread_sort_buf, partsR[i]->tuples, ntuples_per_part * sizeof(tuple_t));
+            if (aligned_len > ntuples_per_part) {
+                memset(&thread_sort_buf[ntuples_per_part], 0x7F, (aligned_len - ntuples_per_part) * sizeof(tuple_t));
+            }
+            
+            tuple_t * in_sort = thread_sort_buf;
+            tuple_t * out_sort = outptr;
+            
+            if(scalarsortflag) scalarsort_tuples(&in_sort, &out_sort, aligned_len);
+            else               avxsort_tuples(&in_sort, &out_sort, aligned_len);
+            
+            if (out_sort != outptr) {
+                memcpy(outptr, out_sort, aligned_len * sizeof(tuple_t));
+            }
+            memset(&outptr[aligned_len], 0x7F, 16 * sizeof(tuple_t));
+        }
+        args->threadrelchunks[my_tid][i].R.tuples     = outptr;
+        args->threadrelchunks[my_tid][i].R.num_tuples = ntuples_per_part;
+        offset += ALIGN_NUMTUPLES(ntuples_per_part) + 16;
+    }
+
+    offset = 0;
+    for(i = 0; i < PARTFANOUT; i++) {
+        tuple_t * outptr = (safe_sorted_S + offset);
+        ntuples_per_part = partsS[i]->num_tuples;
+
+        if (ntuples_per_part > 0) {
+            uint32_t aligned_len = ALIGN_NUMTUPLES(ntuples_per_part);
+            if (aligned_len > 1024 * 1024) { printf("FATAL Skew!\n"); exit(1); }
+            
+            memcpy(thread_sort_buf, partsS[i]->tuples, ntuples_per_part * sizeof(tuple_t));
+            if (aligned_len > ntuples_per_part) {
+                memset(&thread_sort_buf[ntuples_per_part], 0x7F, (aligned_len - ntuples_per_part) * sizeof(tuple_t));
+            }
+            
+            tuple_t * in_sort = thread_sort_buf;
+            tuple_t * out_sort = outptr;
+            
+            if(scalarsortflag) scalarsort_tuples(&in_sort, &out_sort, aligned_len);
+            else               avxsort_tuples(&in_sort, &out_sort, aligned_len);
+            
+            if (out_sort != outptr) {
+                memcpy(outptr, out_sort, aligned_len * sizeof(tuple_t));
+            }
+            memset(&outptr[aligned_len], 0x7F, 16 * sizeof(tuple_t));
+        }
+        args->threadrelchunks[my_tid][i].S.tuples = outptr;
+        args->threadrelchunks[my_tid][i].S.num_tuples = ntuples_per_part;
+        offset += ALIGN_NUMTUPLES(ntuples_per_part) + 16;
+    }
+
+    int numaregionid = get_numa_region_id(my_tid);
+    if (numaregionid < 0 || numaregionid >= 8) numaregionid = 0;
+
+    if(is_first_thread_in_numa_region(my_tid)) {
+        tuple_t * sharedmergebuffer = (tuple_t *) safe_alloc_aligned(MWAY_MERGE_BUFFER_SIZE);
+        args->sharedmergebuffer[numaregionid] = sharedmergebuffer;
+    }
+
+    BARRIER_ARRIVE(args->barrier, rv);
+    if(my_tid == 0) stopTimer(&args->sort);
+
+#ifdef PERF_COUNTERS
+    if(my_tid == 0) PCM_start();
+    BARRIER_ARRIVE(args->barrier, rv);
+#endif
+
+    uint64_t mergeRtotal = 0, mergeStotal = 0;
+    tuple_t * tmpoutR = NULL;
+    tuple_t * tmpoutS = NULL;
+
+    if(args->nthreads == 1) {
+        for(i = 0; i < PARTFANOUT; i ++) {
+            relationpair_t * rels = & args->threadrelchunks[my_tid][i];
+            mergeRtotal += rels->R.num_tuples;
+            mergeStotal += rels->S.num_tuples;
+            partsR[i]->tuples = rels->R.tuples; partsR[i]->num_tuples = rels->R.num_tuples;
+            partsS[i]->tuples = rels->S.tuples; partsS[i]->num_tuples = rels->S.num_tuples;
+        }
+    } else {
+        const uint32_t perthread = PARTFANOUT / args->nthreads;
+        const uint32_t start = my_tid * perthread;
+        const uint32_t end = (my_tid == args->nthreads - 1) ? PARTFANOUT : (start + perthread);
+        
+        uint32_t my_parts = end > start ? end - start : 0;
+        uint32_t num_merge_items = my_parts * args->nthreads + 1024;
+        
+        relation_t ** Rparts_chunk = (relation_t **) calloc(num_merge_items, sizeof(relation_t *));
+        relation_t ** Sparts_chunk = (relation_t **) calloc(num_merge_items, sizeof(relation_t *));
+
+        uint32_t f = 0;
+        for(uint32_t j = start; j < end; j ++) {
+            for(i = 0; i < args->nthreads; i ++) {
+                uint32_t tid = numa_shuffle_strategy(my_tid, i, args->nthreads);
+                relationpair_t * rels = & args->threadrelchunks[tid][j];
+                Rparts_chunk[f] = & rels->R;
+                Sparts_chunk[f] = & rels->S;
+                f++;
+                mergeRtotal += rels->R.num_tuples;
+                mergeStotal += rels->S.num_tuples;
+            }
+        }
+
+        tmpoutR = (tuple_t *) safe_alloc_aligned((mergeRtotal + 1024)*sizeof(tuple_t) + 65536);
+        tmpoutS = (tuple_t *) safe_alloc_aligned((mergeStotal + 1024)*sizeof(tuple_t) + 65536);
+
+        int active_nthreads_in_numa = get_num_active_threads_in_numa(numaregionid);
+        if (active_nthreads_in_numa <= 0) active_nthreads_in_numa = 1; 
+
+        int numatidx = get_thread_index_in_numa(my_tid);
+        if (numatidx < 0) numatidx = 0;
+
+        int bufsz_thr = (MWAY_MERGE_BUFFER_SIZE / active_nthreads_in_numa) / sizeof(tuple_t);
+        if (bufsz_thr <= 0) bufsz_thr = 1; 
+
+        tuple_t * thread_private_mergebuf = (tuple_t *) safe_alloc_aligned(bufsz_thr * sizeof(tuple_t));
+
+        safe_cascaded_merge(tmpoutR, Rparts_chunk, f, thread_private_mergebuf, bufsz_thr, scalarmergeflag);
+        safe_cascaded_merge(tmpoutS, Sparts_chunk, f, thread_private_mergebuf, bufsz_thr, scalarmergeflag);
+        
+        free(thread_private_mergebuf);
+        free(Rparts_chunk);
+        free(Sparts_chunk);
+    }
+
+    BARRIER_ARRIVE(args->barrier, rv);
+    if(my_tid == 0) {
+        stopTimer(&args->mergedelta); args->merge = args->mergedelta; 
+    }
+
+#ifdef JOIN_MATERIALIZE
+    chainedtuplebuffer_t * chainedbuf = chainedtuplebuffer_init();
+#else
+    void * chainedbuf = NULL;
+#endif
+
+    uint64_t nresults = 0;
+    if(args->nthreads > 1){
+        nresults = merge_join((tuple_t *)tmpoutR, (tuple_t *)tmpoutS, mergeRtotal, mergeStotal, chainedbuf);
+    } else {
+        for(i = 0; i < PARTFANOUT; i ++) {
+            nresults += merge_join(partsR[i]->tuples, partsS[i]->tuples,
+                    partsR[i]->num_tuples, partsS[i]->num_tuples, chainedbuf);
+        }
+    }
+    args->result = nresults;
+
+#ifdef JOIN_MATERIALIZE
+    args->threadresult->nresults = nresults;
+    args->threadresult->threadid = my_tid;
+    args->threadresult->results  = (void *) chainedbuf;
+#endif
+
+    BARRIER_ARRIVE(args->barrier, rv);
+    if(my_tid == 0) {
+        stopTimer(&args->join); gettimeofday(&args->end, NULL);
+    }
+
+    free(partsR_mem); free(partsS_mem); free(partsR); free(partsS);
+    free(safe_tmpR_tuples); free(safe_tmpS_tuples);
+    free(safe_sorted_R); free(safe_sorted_S);
+    free(thread_sort_buf);
+    free(args->threadrelchunks[my_tid]);
+    
+    if(args->nthreads > 1){
+        free(tmpoutR); free(tmpoutS);
+    }
+
+    return 0;
+}
